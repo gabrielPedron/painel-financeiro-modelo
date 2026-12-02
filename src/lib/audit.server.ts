@@ -2,7 +2,7 @@
 // Runs a suite of checks per connected account, upserts findings into
 // `audit_findings`, and (when auto-fixable) enqueues the corresponding jobs.
 import { supabaseAdmin, logSync } from "./ml-oauth.server";
-import { getAccountToken, enqueueAdsJobs, enqueueVisitsJobs, enqueueBillingJobs, enqueueOrdersJobs, fetchBillingTotal, fetchPeriods } from "./ml-sync.server";
+import { getAccountToken, enqueueAdsJobs, enqueueVisitsJobs, enqueueBillingJobs, enqueueOrdersJobs, enqueueItemsJob, fetchBillingTotal, fetchPeriods } from "./ml-sync.server";
 
 const ML_API = "https://api.mercadolibre.com";
 
@@ -205,6 +205,17 @@ export async function runAudit(): Promise<{ accounts: number; findings: number; 
     } catch (e) {
       errors.push(`${label}: token ${(e as Error).message}`);
       continue;
+    }
+
+    // Catálogo de anúncios (ml_items): um job por conta, todo dia, na carona da auditoria. Sem isso ele só
+    // mudava pelo "Sincronizar agora" e ficou parado de 26/10 a 18/11/2026, com preço e status velhos na
+    // tela Anúncios. Sem external_user_id o worker recusa o job, então nem enfileira.
+    if (acc.external_user_id) {
+      try {
+        await enqueueItemsJob(acc.id, ownerId);
+      } catch (e) {
+        errors.push(`${label}: items ${(e as Error).message}`);
+      }
     }
 
     // --- A. Completude vs API (auto-corrigível)

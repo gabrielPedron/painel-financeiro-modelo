@@ -2,8 +2,9 @@ import { createFileRoute } from "@tanstack/react-router";
 import { cronAutorizado } from "@/lib/segredo";
 
 // Dispara os alertas do Telegram. Chamado pelo pg_cron:
-//  - a cada 5 min com {"mode":"sales"} (vendas + reenvio de falhas)
-//  - 1x por dia com {"mode":"daily"} (anúncios com MC negativa)
+//  - 1x por dia com {"mode":"daily"}: resumo dos dias fechados (vendas pela Conciliação, anúncios pela tela Anúncios)
+//  - a cada 5 min com {"mode":"sales"}: só reenvia o que ficou pendente ou falhou (o nome ficou de quando era
+//    uma mensagem por venda)
 export const Route = createFileRoute("/api/public/hooks/telegram-alerts")({
   server: {
     handlers: {

@@ -119,8 +119,13 @@ CREATE FUNCTION public.anuncios_margem(_account_ids uuid[], _from date, _to date
     LANGUAGE sql STABLE SECURITY DEFINER
     SET search_path TO 'public'
     AS $$
-  WITH owner AS (SELECT public.team_owner() AS oid),
-  permitidas AS (SELECT unnest(public.contas_permitidas(_account_ids)) AS id),
+  WITH permitidas AS (SELECT unnest(public.contas_permitidas(_account_ids)) AS id),
+  -- Dono de cada conta: o custo do SKU é do dono, também na chamada do servidor (sem usuário).
+  donos AS (
+    SELECT a.id AS account_id, a.owner_id
+    FROM public.marketplace_accounts a
+    WHERE a.id IN (SELECT id FROM permitidas)
+  ),
   adsp AS (SELECT * FROM public.ml_ads_periodo(_account_ids, _from, _to)),
   r AS (SELECT * FROM public.mp_reconciliation(public.contas_permitidas(_account_ids), _from, _to)),
   itens AS (
@@ -177,7 +182,7 @@ CREATE FUNCTION public.anuncios_margem(_account_ids uuid[], _from date, _to date
   ),
   receita_conta AS (SELECT v.account_id, sum(v.receita)::numeric AS receita_total FROM vendas v GROUP BY 1),
   custo_sku AS (
-    SELECT ps.sku, ps.is_kit,
+    SELECT ps.owner_id, ps.sku, ps.is_kit,
            CASE WHEN ps.is_kit THEN (
              SELECT COALESCE(SUM(cps.custo_base * kc.quantity),0) FROM public.kit_components kc
              LEFT JOIN public.product_skus cps ON cps.owner_id = ps.owner_id AND cps.sku = kc.component_sku
@@ -189,7 +194,7 @@ CREATE FUNCTION public.anuncios_margem(_account_ids uuid[], _from date, _to date
              LEFT JOIN public.product_skus cps ON cps.owner_id = ps.owner_id AND cps.sku = kc.component_sku
              WHERE kc.owner_id = ps.owner_id AND kc.kit_sku = ps.sku
            ) ELSE (CASE WHEN COALESCE(ps.custo_base,0)=0 THEN 1 ELSE 0 END) END AS faltando_cnt
-    FROM public.product_skus ps WHERE ps.owner_id = (SELECT oid FROM owner)
+    FROM public.product_skus ps WHERE ps.owner_id IN (SELECT owner_id FROM donos)
   ),
   calc AS (
     SELECT v.account_id, v.item_id, COALESCE(it.title, v.item_id) AS titulo,
@@ -208,7 +213,8 @@ CREATE FUNCTION public.anuncios_margem(_account_ids uuid[], _from date, _to date
     LEFT JOIN public.ml_items it ON it.account_id = v.account_id AND it.item_id = v.item_id
     LEFT JOIN ads ad ON ad.account_id = v.account_id AND ad.item_id = v.item_id
     LEFT JOIN perdas pe ON pe.account_id = v.account_id AND pe.item_id = v.item_id
-    LEFT JOIN custo_sku cs ON cs.sku = btrim(v.seller_sku)
+    LEFT JOIN donos dn ON dn.account_id = v.account_id
+    LEFT JOIN custo_sku cs ON cs.owner_id = dn.owner_id AND cs.sku = btrim(v.seller_sku)
     LEFT JOIN receita_conta rc ON rc.account_id = v.account_id
     LEFT JOIN custo_periodo cp ON cp.account_id = v.account_id
   )
@@ -844,6 +850,32 @@ $$;
 
 
 --
+-- Name: chamar_gancho(text, jsonb, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.chamar_gancho(_gancho text, _corpo jsonb DEFAULT '{}'::jsonb, _timeout_ms integer DEFAULT 120000) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'vault', 'net'
+    AS $$
+DECLARE
+  v_base text;
+  v_segredo text;
+BEGIN
+  SELECT decrypted_secret INTO v_base FROM vault.decrypted_secrets WHERE name = 'app_base_url' LIMIT 1;
+  SELECT decrypted_secret INTO v_segredo FROM vault.decrypted_secrets WHERE name = 'ml_cron_secret' LIMIT 1;
+  IF v_base IS NULL OR v_segredo IS NULL THEN
+    RETURN NULL;
+  END IF;
+  RETURN net.http_post(
+    url := v_base || '/api/public/hooks/' || _gancho,
+    headers := jsonb_build_object('Content-Type', 'application/json', 'x-cron-secret', v_segredo),
+    body := _corpo,
+    timeout_milliseconds := _timeout_ms);
+END;
+$$;
+
+
+--
 -- Name: clear_expense_month(uuid, date); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1139,6 +1171,29 @@ BEGIN
   ORDER BY 5 DESC;
 END;
 $$;
+
+
+--
+-- Name: configurar_agendador(text, text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.configurar_agendador(_endereco_app text, _segredo text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'vault'
+    AS $_$
+BEGIN
+  IF _endereco_app !~ '^https://[^/]+$' THEN
+    RAISE EXCEPTION 'Endereço inválido: use https://... sem barra no final (recebido: %)', _endereco_app;
+  END IF;
+  IF _segredo IS NULL OR length(_segredo) < 32 THEN
+    RAISE EXCEPTION 'Segredo curto demais: use ao menos 32 caracteres aleatórios.';
+  END IF;
+  PERFORM public.vault_set_secret('app_base_url', _endereco_app,
+    (SELECT id FROM vault.secrets WHERE name = 'app_base_url' LIMIT 1));
+  PERFORM public.vault_set_secret('ml_cron_secret', _segredo,
+    (SELECT id FROM vault.secrets WHERE name = 'ml_cron_secret' LIMIT 1));
+END;
+$_$;
 
 
 --
@@ -4872,171 +4927,80 @@ $$;
 
 
 --
--- Name: telegram_ad_candidates(uuid, integer); Type: FUNCTION; Schema: public; Owner: -
+-- Name: telegram_anuncios(uuid, date, date); Type: FUNCTION; Schema: public; Owner: -
 --
 
-CREATE FUNCTION public.telegram_ad_candidates(_owner_id uuid, _dias integer DEFAULT 30) RETURNS TABLE(account_id uuid, account_nickname text, item_id text, titulo text, seller_sku text, receita numeric, cmv numeric, ads numeric, margem numeric, margem_pct numeric, custo_faltando boolean)
-    LANGUAGE sql STABLE SECURITY DEFINER
-    SET search_path TO 'public'
-    AS $$
-  WITH accs AS (
-    SELECT a.id, a.nickname FROM public.marketplace_accounts a
-    WHERE a.owner_id = _owner_id AND a.status = 'conectada'
-  ),
-  vendas AS (
-    SELECT oi.account_id, oi.item_id,
-           max(oi.seller_sku) AS seller_sku,
-           max(oi.title) AS titulo,
-           sum(oi.unit_price * oi.quantity)::numeric AS receita,
-           sum(COALESCE(oi.sale_fee,0) * oi.quantity)::numeric AS comissao,
-           sum(oi.quantity)::numeric AS unidades
-    FROM public.ml_order_items oi
-    JOIN public.ml_orders o ON o.id = oi.order_ref
-    WHERE oi.account_id IN (SELECT id FROM accs)
-      AND o.date_created >= now() - (_dias || ' days')::interval
-      AND o.status IN ('paid','shipped','delivered','partially_refunded')
-    GROUP BY oi.account_id, oi.item_id
-  ),
-  ads AS (
-    SELECT a.account_id, a.item_id, sum(a.cost)::numeric AS ads
-    FROM public.ml_ads_daily a
-    WHERE a.account_id IN (SELECT id FROM accs)
-      AND a.date >= (now() - (_dias || ' days')::interval)::date
-      AND a.item_id IS NOT NULL
-    GROUP BY a.account_id, a.item_id
-  ),
-  custo_sku AS (
-    SELECT ps.sku,
-           CASE WHEN ps.is_kit THEN (
-             SELECT COALESCE(SUM(cps.custo_base * kc.quantity),0)
-             FROM public.kit_components kc
-             LEFT JOIN public.product_skus cps ON cps.owner_id = ps.owner_id AND cps.sku = kc.component_sku
-             WHERE kc.owner_id = ps.owner_id AND kc.kit_sku = ps.sku
-           ) ELSE COALESCE(ps.custo_base,0) END AS custo_unit,
-           CASE WHEN ps.is_kit THEN (
-             SELECT count(*) FILTER (WHERE cps.custo_base IS NULL OR cps.custo_base = 0)
-             FROM public.kit_components kc
-             LEFT JOIN public.product_skus cps ON cps.owner_id = ps.owner_id AND cps.sku = kc.component_sku
-             WHERE kc.owner_id = ps.owner_id AND kc.kit_sku = ps.sku
-           ) ELSE (CASE WHEN COALESCE(ps.custo_base,0)=0 THEN 1 ELSE 0 END) END AS faltando_cnt
-    FROM public.product_skus ps
-    WHERE ps.owner_id = _owner_id
-  )
-  SELECT v.account_id, ac.nickname, v.item_id, v.titulo, v.seller_sku,
-         v.receita,
-         (COALESCE(cs.custo_unit,0) * v.unidades)::numeric AS cmv,
-         COALESCE(ad.ads,0)::numeric AS ads,
-         (v.receita - v.comissao - COALESCE(ad.ads,0) - COALESCE(cs.custo_unit,0) * v.unidades)::numeric AS margem,
-         CASE WHEN v.receita > 0 THEN
-           ((v.receita - v.comissao - COALESCE(ad.ads,0) - COALESCE(cs.custo_unit,0) * v.unidades) / v.receita * 100)::numeric
-         ELSE NULL END AS margem_pct,
-         (cs.sku IS NULL OR COALESCE(cs.faltando_cnt,0) > 0) AS custo_faltando
-  FROM vendas v
-  JOIN accs ac ON ac.id = v.account_id
-  LEFT JOIN ads ad ON ad.account_id = v.account_id AND ad.item_id = v.item_id
-  LEFT JOIN custo_sku cs ON cs.sku = btrim(v.seller_sku);
-$$;
-
-
---
--- Name: telegram_sale_candidates(uuid, timestamp with time zone, integer); Type: FUNCTION; Schema: public; Owner: -
---
-
-CREATE FUNCTION public.telegram_sale_candidates(_owner_id uuid, _since timestamp with time zone, _limit integer) RETURNS TABLE(account_id uuid, account_nickname text, order_id bigint, order_date timestamp with time zone, sku text, title text, units integer, receita numeric, liquido numeric, cmv numeric, imposto numeric, margem numeric, margem_pct numeric, cmv_missing boolean)
+CREATE FUNCTION public.telegram_anuncios(_owner_id uuid, _from date, _to date) RETURNS TABLE(account_id uuid, account_nickname text, item_id text, titulo text, seller_sku text, unidades bigint, receita numeric, comissao numeric, frete numeric, frete_rateado numeric, imposto numeric, ads numeric, cmv numeric, custo_faltando boolean, margem numeric, margem_pct numeric)
     LANGUAGE plpgsql STABLE SECURITY DEFINER
     SET search_path TO 'public'
     AS $$
+DECLARE _contas uuid[];
 BEGIN
+  IF _owner_id IS NULL THEN
+    RETURN;
+  END IF;
+  IF auth.uid() IS NOT NULL AND _owner_id IS DISTINCT FROM public.team_owner() THEN
+    RAISE EXCEPTION 'Acesso negado ao dono %', _owner_id;
+  END IF;
+  SELECT array_agg(a.id) INTO _contas FROM public.marketplace_accounts a WHERE a.owner_id = _owner_id;
+  IF _contas IS NULL THEN
+    RETURN;
+  END IF;
+
   RETURN QUERY
-  WITH ord AS (
-    SELECT o.id, o.account_id, o.order_id, o.date_created, o.total_amount,
-           ((o.date_created AT TIME ZONE 'America/Sao_Paulo')::date) AS day_sp,
-           a.nickname
-    FROM public.ml_orders o
-    JOIN public.marketplace_accounts a ON a.id = o.account_id
-    WHERE a.owner_id = _owner_id
-      AND o.date_created >= _since
-      AND o.status IN ('paid','shipped','delivered','partially_refunded')
-    ORDER BY o.date_created DESC
-    LIMIT _limit
-  ),
-  custo_sku AS (
-    SELECT ps.sku,
-           CASE WHEN ps.is_kit THEN (
-             SELECT COALESCE(SUM(cps.custo_base * kc.quantity),0)
-             FROM public.kit_components kc
-             LEFT JOIN public.product_skus cps ON cps.owner_id = ps.owner_id AND cps.sku = kc.component_sku
-             WHERE kc.owner_id = ps.owner_id AND kc.kit_sku = ps.sku
-           ) ELSE COALESCE(ps.custo_base,0) END AS custo_unit,
-           CASE WHEN ps.is_kit THEN (
-             SELECT count(*) FILTER (WHERE cps.custo_base IS NULL OR cps.custo_base = 0)
-             FROM public.kit_components kc
-             LEFT JOIN public.product_skus cps ON cps.owner_id = ps.owner_id AND cps.sku = kc.component_sku
-             WHERE kc.owner_id = ps.owner_id AND kc.kit_sku = ps.sku
-           ) ELSE (CASE WHEN COALESCE(ps.custo_base,0)=0 THEN 1 ELSE 0 END) END AS faltando_cnt
-    FROM public.product_skus ps
-    WHERE ps.owner_id = _owner_id
-  ),
-  it AS (
-    SELECT i.order_ref,
-           SUM(i.quantity)::integer AS units,
-           COALESCE(SUM(i.sale_fee * i.quantity),0)::numeric AS ml_commission,
-           COALESCE(SUM(i.unit_price * i.quantity),0)::numeric AS receita_produto,
-           (ARRAY_AGG(i.seller_sku ORDER BY i.created_at, i.id))[1] AS sku,
-           (ARRAY_AGG(i.title ORDER BY i.created_at, i.id))[1] AS title,
-           COALESCE(SUM(COALESCE(cs.custo_unit,0) * i.quantity),0)::numeric AS cmv,
-           bool_or(cs.sku IS NULL OR COALESCE(cs.faltando_cnt,0) > 0) AS cmv_missing
-    FROM public.ml_order_items i
-    LEFT JOIN custo_sku cs ON cs.sku = btrim(i.seller_sku)
-    WHERE i.order_ref IN (SELECT o.id FROM ord o)
-    GROUP BY i.order_ref
-  ),
-  pay AS (
-    SELECT p.account_id, p.order_id,
-           COALESCE(SUM(p.net_received_amount) FILTER (WHERE p.status='approved'),0)::numeric AS mp_net
-    FROM public.mp_payments p
-    WHERE p.order_id IS NOT NULL
-    GROUP BY p.account_id, p.order_id
-  ),
-  bill AS (
-    SELECT b.account_id, b.order_id,
-           SUM(b.amount * CASE WHEN b.detail_type = 'BONUS' THEN -1 ELSE 1 END)::numeric AS fees
-    FROM public.ml_billing_details b
-    WHERE b.order_id IS NOT NULL
-      AND COALESCE(b.concept_type, '') <> 'MCLICS'
-      AND b.order_id IN (SELECT o.order_id FROM ord o)
-    GROUP BY b.account_id, b.order_id
-  ),
-  base AS (
-    SELECT o.account_id, o.nickname, o.order_id, o.date_created,
-           it.sku, it.title, COALESCE(it.units,0) AS units,
-           o.total_amount AS receita,
-           CASE WHEN COALESCE(pp.mp_net,0) > 0 THEN pp.mp_net
-                WHEN bb.fees IS NOT NULL THEN o.total_amount - bb.fees
-                ELSE o.total_amount - COALESCE(it.ml_commission,0) END AS liquido,
-           COALESCE(it.cmv,0) AS cmv,
-           COALESCE(it.cmv_missing, true) AS cmv_missing,
-           COALESCE(COALESCE(it.receita_produto,0) * tx.rate / 100.0, 0) AS imposto
-    FROM ord o
-    LEFT JOIN it ON it.order_ref = o.id
-    LEFT JOIN pay pp ON pp.account_id = o.account_id AND pp.order_id = o.order_id
-    LEFT JOIN bill bb ON bb.account_id = o.account_id AND bb.order_id = o.order_id
-    LEFT JOIN LATERAL (
-      SELECT t.rate FROM public.account_tax_rates t
-      WHERE t.account_id = o.account_id
-        AND t.valid_from <= o.day_sp
-        AND (t.valid_to IS NULL OR t.valid_to >= o.day_sp)
-      ORDER BY t.valid_from DESC LIMIT 1
-    ) tx ON true
-  )
-  SELECT b.account_id, b.nickname, b.order_id, b.date_created, b.sku, b.title,
-         b.units, b.receita, b.liquido, b.cmv, b.imposto,
-         (b.liquido - b.cmv - b.imposto)::numeric AS margem,
-         CASE WHEN b.receita > 0 THEN ((b.liquido - b.cmv - b.imposto) / b.receita * 100)::numeric ELSE NULL END,
-         b.cmv_missing
-  FROM base b;
+  SELECT m.account_id, a.nickname, m.item_id, m.titulo, m.seller_sku, m.unidades, m.receita, m.comissao,
+         m.frete, m.frete_rateado, m.imposto, m.ads, m.cmv, m.custo_faltando, m.margem,
+         CASE WHEN m.receita > 0 THEN (m.margem / m.receita * 100)::numeric END
+  FROM public.anuncios_margem(_contas, _from, _to) m
+  JOIN public.marketplace_accounts a ON a.id = m.account_id
+  ORDER BY m.margem;
 END;
 $$;
+
+
+--
+-- Name: FUNCTION telegram_anuncios(_owner_id uuid, _from date, _to date); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.telegram_anuncios(_owner_id uuid, _from date, _to date) IS 'Anúncios da tela Anúncios (anuncios_margem) das contas de um dono, para o alerta de anúncio negativo. Só o servidor executa.';
+
+
+--
+-- Name: telegram_vendas(uuid, date, date, timestamp with time zone); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.telegram_vendas(_owner_id uuid, _from date, _to date, _since timestamp with time zone DEFAULT NULL::timestamp with time zone) RETURNS TABLE(account_id uuid, account_nickname text, order_id bigint, order_date timestamp with time zone, sku text, title text, units integer, receita numeric, cmv numeric, cmv_missing boolean, imposto numeric, imposto_missing boolean, ads_rateado numeric, resultado numeric, resultado_pct numeric)
+    LANGUAGE plpgsql STABLE SECURITY DEFINER
+    SET search_path TO 'public'
+    AS $$
+DECLARE _contas uuid[];
+BEGIN
+  IF _owner_id IS NULL THEN
+    RETURN;
+  END IF;
+  -- Servidor (sem usuário) passa; usuário logado, só a própria equipe.
+  IF auth.uid() IS NOT NULL AND _owner_id IS DISTINCT FROM public.team_owner() THEN
+    RAISE EXCEPTION 'Acesso negado ao dono %', _owner_id;
+  END IF;
+  SELECT array_agg(a.id) INTO _contas FROM public.marketplace_accounts a WHERE a.owner_id = _owner_id;
+
+  RETURN QUERY
+  SELECT r.account_id, a.nickname, r.order_id, r.order_date, r.sku, r.title, r.units,
+         r.receita, r.cmv, r.cmv_missing, r.imposto, r.imposto_missing, r.ads_rateado,
+         r.resultado, r.resultado_pct
+  FROM public.mp_reconciliation(_contas, _from, _to) r
+  JOIN public.marketplace_accounts a ON a.id = r.account_id
+  WHERE _since IS NULL OR r.order_date >= _since
+  ORDER BY r.order_date;
+END;
+$$;
+
+
+--
+-- Name: FUNCTION telegram_vendas(_owner_id uuid, _from date, _to date, _since timestamp with time zone); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.telegram_vendas(_owner_id uuid, _from date, _to date, _since timestamp with time zone) IS 'Vendas da Conciliação (mp_reconciliation) das contas de um dono, para o resumo diário do Telegram. Só o servidor executa.';
 
 
 --
@@ -8993,6 +8957,14 @@ GRANT ALL ON FUNCTION public.card_invoice_undo(_invoice_id uuid) TO service_role
 
 
 --
+-- Name: FUNCTION chamar_gancho(_gancho text, _corpo jsonb, _timeout_ms integer); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.chamar_gancho(_gancho text, _corpo jsonb, _timeout_ms integer) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.chamar_gancho(_gancho text, _corpo jsonb, _timeout_ms integer) TO service_role;
+
+
+--
 -- Name: FUNCTION clear_expense_month(_expense_id uuid, _month date); Type: ACL; Schema: public; Owner: -
 --
 
@@ -9053,6 +9025,14 @@ GRANT ALL ON FUNCTION public.conc_recebimentos_resumo(_account_ids uuid[], _from
 REVOKE ALL ON FUNCTION public.conc_tarifas_canceladas(_account_ids uuid[], _from date, _to date) FROM PUBLIC;
 GRANT ALL ON FUNCTION public.conc_tarifas_canceladas(_account_ids uuid[], _from date, _to date) TO authenticated;
 GRANT ALL ON FUNCTION public.conc_tarifas_canceladas(_account_ids uuid[], _from date, _to date) TO service_role;
+
+
+--
+-- Name: FUNCTION configurar_agendador(_endereco_app text, _segredo text); Type: ACL; Schema: public; Owner: -
+--
+
+REVOKE ALL ON FUNCTION public.configurar_agendador(_endereco_app text, _segredo text) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.configurar_agendador(_endereco_app text, _segredo text) TO service_role;
 
 
 --
@@ -9911,21 +9891,19 @@ GRANT ALL ON FUNCTION public.team_users() TO service_role;
 
 
 --
--- Name: FUNCTION telegram_ad_candidates(_owner_id uuid, _dias integer); Type: ACL; Schema: public; Owner: -
+-- Name: FUNCTION telegram_anuncios(_owner_id uuid, _from date, _to date); Type: ACL; Schema: public; Owner: -
 --
 
-REVOKE ALL ON FUNCTION public.telegram_ad_candidates(_owner_id uuid, _dias integer) FROM PUBLIC;
-GRANT ALL ON FUNCTION public.telegram_ad_candidates(_owner_id uuid, _dias integer) TO authenticated;
-GRANT ALL ON FUNCTION public.telegram_ad_candidates(_owner_id uuid, _dias integer) TO service_role;
+REVOKE ALL ON FUNCTION public.telegram_anuncios(_owner_id uuid, _from date, _to date) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.telegram_anuncios(_owner_id uuid, _from date, _to date) TO service_role;
 
 
 --
--- Name: FUNCTION telegram_sale_candidates(_owner_id uuid, _since timestamp with time zone, _limit integer); Type: ACL; Schema: public; Owner: -
+-- Name: FUNCTION telegram_vendas(_owner_id uuid, _from date, _to date, _since timestamp with time zone); Type: ACL; Schema: public; Owner: -
 --
 
-REVOKE ALL ON FUNCTION public.telegram_sale_candidates(_owner_id uuid, _since timestamp with time zone, _limit integer) FROM PUBLIC;
-GRANT ALL ON FUNCTION public.telegram_sale_candidates(_owner_id uuid, _since timestamp with time zone, _limit integer) TO authenticated;
-GRANT ALL ON FUNCTION public.telegram_sale_candidates(_owner_id uuid, _since timestamp with time zone, _limit integer) TO service_role;
+REVOKE ALL ON FUNCTION public.telegram_vendas(_owner_id uuid, _from date, _to date, _since timestamp with time zone) FROM PUBLIC;
+GRANT ALL ON FUNCTION public.telegram_vendas(_owner_id uuid, _from date, _to date, _since timestamp with time zone) TO service_role;
 
 
 --
@@ -10527,7 +10505,9 @@ ON CONFLICT (sub_type) DO NOTHING;
 
 
 -- ---------------------------------------------------------------------------
--- Instalação: três funções que só existem na base (não vêm do banco de origem).
+-- Instalação: definir_primeiro_dono só existe na base (não vem do banco de origem).
+-- configurar_agendador e chamar_gancho vêm da foto do banco (a origem passou a usá-las em
+-- 25/11/2026); as permissões delas são repetidas abaixo para a garantia ficar à vista.
 -- Todas fechadas para o navegador: só o servidor (service_role) e o SQL Editor rodam.
 -- ---------------------------------------------------------------------------
 
@@ -10557,48 +10537,9 @@ BEGIN
 END;
 $$;
 
--- 2. Endereço do app e segredo do agendador ficam no cofre, nunca em arquivo.
---    O mesmo segredo vai para o Worker (wrangler secret put ML_CRON_SECRET).
-CREATE FUNCTION public.configurar_agendador(_endereco_app text, _segredo text) RETURNS void
-    LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'public', 'vault'
-    AS $$
-BEGIN
-  IF _endereco_app !~ '^https://[^/]+$' THEN
-    RAISE EXCEPTION 'Endereço inválido: use https://... sem barra no final (recebido: %)', _endereco_app;
-  END IF;
-  IF _segredo IS NULL OR length(_segredo) < 32 THEN
-    RAISE EXCEPTION 'Segredo curto demais: use ao menos 32 caracteres aleatórios.';
-  END IF;
-  PERFORM public.vault_set_secret('app_base_url', _endereco_app,
-    (SELECT id FROM vault.secrets WHERE name = 'app_base_url' LIMIT 1));
-  PERFORM public.vault_set_secret('ml_cron_secret', _segredo,
-    (SELECT id FROM vault.secrets WHERE name = 'ml_cron_secret' LIMIT 1));
-END;
-$$;
-
--- 3. O que cada agendamento roda. Enquanto o cofre não tiver endereço e segredo,
---    não chama nada: o banco recém-instalado fica quieto até a configuração.
-CREATE FUNCTION public.chamar_gancho(_gancho text, _corpo jsonb DEFAULT '{}'::jsonb, _timeout_ms integer DEFAULT 120000) RETURNS bigint
-    LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'public', 'vault', 'net'
-    AS $$
-DECLARE
-  v_base text;
-  v_segredo text;
-BEGIN
-  SELECT decrypted_secret INTO v_base FROM vault.decrypted_secrets WHERE name = 'app_base_url' LIMIT 1;
-  SELECT decrypted_secret INTO v_segredo FROM vault.decrypted_secrets WHERE name = 'ml_cron_secret' LIMIT 1;
-  IF v_base IS NULL OR v_segredo IS NULL THEN
-    RETURN NULL;
-  END IF;
-  RETURN net.http_post(
-    url := v_base || '/api/public/hooks/' || _gancho,
-    headers := jsonb_build_object('Content-Type', 'application/json', 'x-cron-secret', v_segredo),
-    body := _corpo,
-    timeout_milliseconds := _timeout_ms);
-END;
-$$;
+-- Endereço do app e segredo do agendador ficam no cofre, nunca em arquivo: public.configurar_agendador
+-- grava os dois (o mesmo segredo vai para o Worker: wrangler secret put ML_CRON_SECRET) e cada agendamento
+-- roda public.chamar_gancho, que não chama nada enquanto o cofre estiver vazio.
 
 REVOKE ALL ON FUNCTION public.definir_primeiro_dono(text, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.configurar_agendador(text, text) FROM PUBLIC, anon, authenticated;

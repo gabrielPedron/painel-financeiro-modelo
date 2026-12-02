@@ -3360,36 +3360,42 @@ export type Database = {
           member_id: string
         }[]
       }
-      telegram_ad_candidates: {
-        Args: { _dias?: number; _owner_id: string }
+      telegram_anuncios: {
+        Args: { _from: string; _owner_id: string; _to: string }
         Returns: {
           account_id: string
           account_nickname: string
           ads: number
           cmv: number
+          comissao: number
           custo_faltando: boolean
+          frete: number
+          frete_rateado: number
+          imposto: number
           item_id: string
           margem: number
           margem_pct: number
           receita: number
           seller_sku: string
           titulo: string
+          unidades: number
         }[]
       }
-      telegram_sale_candidates: {
-        Args: { _limit: number; _owner_id: string; _since: string }
+      telegram_vendas: {
+        Args: { _from: string; _owner_id: string; _since?: string; _to: string }
         Returns: {
           account_id: string
           account_nickname: string
+          ads_rateado: number
           cmv: number
           cmv_missing: boolean
           imposto: number
-          liquido: number
-          margem: number
-          margem_pct: number
+          imposto_missing: boolean
           order_date: string
           order_id: number
           receita: number
+          resultado: number
+          resultado_pct: number
           sku: string
           title: string
           units: number

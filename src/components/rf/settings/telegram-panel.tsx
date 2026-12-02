@@ -54,6 +54,7 @@ const CFG_KEY = ["telegram_config"] as const;
 const LOG_KEY = ["telegram_alert_log"] as const;
 
 const TIPO_LABEL: Record<string, string> = {
+  resumo_diario: "Resumo do dia",
   margem_baixa: "Margem baixa",
   prejuizo: "Prejuízo",
   anuncio_negativo: "Anúncio negativo",
@@ -66,8 +67,9 @@ export function TelegramPanel() {
       <header>
         <h2 className="text-xl font-semibold tracking-tight">Telegram</h2>
         <p className="text-sm text-muted-foreground">
-          Canal de alertas: o sistema avisa no grupo quando uma venda ou anúncio sai da margem
-          esperada. O bot não recebe mais lançamentos.
+          Canal de alertas: uma mensagem por dia, às 7h, com as vendas da véspera que saíram da margem
+          (pela Conciliação) e os anúncios que ficaram com margem negativa (pela tela Anúncios). Dia sem
+          nada a avisar não manda mensagem. O bot não recebe lançamentos.
         </p>
       </header>
       <ConfigCard />
@@ -170,9 +172,9 @@ function ConfigCard() {
   });
 
   const runNow = useMutation({
-    mutationFn: async () => await runFn({ data: { mode: "sales" } }),
+    mutationFn: async () => await runFn({ data: { mode: "daily" } }),
     onSuccess: (r) => {
-      toast.success(`${r.enfileirados} novo(s) alerta(s), ${r.enviados} enviado(s)`);
+      toast.success(`${r.enfileirados} resumo(s) novo(s), ${r.enviados} enviado(s)`);
       qc.invalidateQueries({ queryKey: LOG_KEY });
     },
     onError: (e: Error) => toast.error(e.message),
@@ -217,28 +219,28 @@ function ConfigCard() {
         <ToggleRow
           id="tg-prej"
           label="Venda com prejuízo"
-          hint="Margem de contribuição negativa."
+          hint="Resultado negativo na Conciliação (com ADS, frete e imposto)."
           checked={form.alert_prejuizo}
           onChange={(v) => set("alert_prejuizo", v)}
         />
         <ToggleRow
           id="tg-baixa"
           label="Venda com margem abaixo do esperado"
-          hint="Usa o limite configurado abaixo."
+          hint="Resultado da Conciliação abaixo da margem mínima configurada abaixo."
           checked={form.alert_margem_baixa}
           onChange={(v) => set("alert_margem_baixa", v)}
         />
         <ToggleRow
           id="tg-ads"
-          label="Anúncio com MC% negativa"
-          hint="Verificado uma vez por dia, sem repetir enquanto continuar negativo."
+          label="Anúncio com margem negativa"
+          hint="Margem da tela Anúncios nos últimos 30 dias. Avisa quando fica negativo, sem repetir enquanto continuar."
           checked={form.alert_anuncio_negativo}
           onChange={(v) => set("alert_anuncio_negativo", v)}
         />
         <ToggleRow
           id="tg-semcusto"
-          label="Resumo de vendas sem custo cadastrado"
-          hint="Vendas sem custo nunca geram alerta de margem; este resumo avisa quantas são."
+          label="Vendas do dia sem custo cadastrado"
+          hint="Vendas sem custo (ou sem alíquota) ficam fora da margem; o resumo diz quantas foram no dia."
           checked={form.alert_sem_custo_resumo}
           onChange={(v) => set("alert_sem_custo_resumo", v)}
         />
@@ -263,7 +265,7 @@ function ConfigCard() {
               onChange={(e) => set("max_alertas_hora", Number(e.target.value))}
             />
             <p className="text-xs text-muted-foreground">
-              Se estourar, os alertas viram uma única mensagem de resumo.
+              O que passar disso sai na hora seguinte.
             </p>
           </div>
         </div>
@@ -347,7 +349,8 @@ function HistoryCard() {
       const { data, error } = await supabase
         .from("telegram_alert_log")
         .select("id, created_at, sent_at, alert_type, ref_key, status, attempts, last_error, message")
-        .neq("status", "suprimido")
+        // O resumo do dia sem nada a avisar aparece ("Nada a avisar"); os suprimidos antigos, por venda, não.
+        .or("status.neq.suprimido,alert_type.eq.resumo_diario")
         .order("created_at", { ascending: false })
         .limit(50);
       if (error) throw error;
@@ -380,7 +383,7 @@ function HistoryCard() {
           <EmptyState
             icon={AlertTriangle}
             title="Nenhum alerta ainda"
-            description="Assim que uma venda ficar abaixo da margem, ela aparece aqui."
+            description="O resumo de cada dia aparece aqui, também quando não houve nada a avisar."
           />
         ) : (
           <div className="overflow-x-auto">

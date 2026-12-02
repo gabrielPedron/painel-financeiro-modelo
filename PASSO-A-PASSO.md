@@ -10,8 +10,9 @@ IA abrir, ou direto na tela do sistema. No chat vão só valores que a IA pedir 
 
 Faça com antecedência: o item 4 pode levar dias.
 
-1. **GitHub.** Crie a conta em https://github.com e mande o seu nome de usuário para o mentor.
-   Chega um convite por e-mail: aceite. Sem isso o modelo não abre (aparece "404").
+1. **GitHub.** Crie a conta em https://github.com. É onde fica guardado o código do seu sistema.
+   O repositório-modelo é público: o mentor te manda o link, e qualquer conta do GitHub consegue
+   copiá-lo (ninguém além do mentor consegue alterá-lo).
 2. **Cloudflare.** Crie a conta em https://dash.cloudflare.com e ative o **plano pago do Workers**
    (cerca de US$ 5 por mês, no cartão). É onde o sistema fica no ar.
 3. **Supabase.** Crie a conta em https://supabase.com (o plano gratuito serve). É o banco de
@@ -27,13 +28,30 @@ Faça com antecedência: o item 4 pode levar dias.
 
 ## Na call (uns 35 minutos)
 
-1. **Copie o modelo.** No GitHub, abra o repositório-modelo, clique em **Use this template >
+1. **Copie o modelo.** No GitHub, abra o link do repositório-modelo que o mentor mandou, clique em **Use this template >
    Create a new repository**, marque **Private** e crie. Na página do seu repositório novo,
    copie o endereço da barra do navegador.
 2. **Chame a IA.** Crie uma pasta vazia (por exemplo, "Sistemas" em Documentos). No Claude, abra a
-   aba **Code**, escolha essa pasta e mande esta mensagem, com o endereço que você copiou:
+   aba **Code** e escolha essa pasta. Copie a mensagem abaixo (botão de copiar no canto do quadro),
+   troque o endereço pelo do **seu** repositório novo (o que você copiou no passo 1, não o do
+   modelo) e mande:
 
-   > Clone https://github.com/SEU-USUARIO/SEU-REPOSITORIO e siga o INSTALAR.md que está dentro dele.
+   ```text
+   Oi, Claude. Tenho uma loja no Mercado Livre e participo de uma mentoria para montar meu próprio sistema financeiro. Não sou programador: fale comigo sem termos técnicos e me peça só os cliques que dependem de mim.
+
+   Copiei o modelo de painel financeiro para o meu GitHub: https://github.com/SEU-USUARIO/SEU-REPOSITORIO
+
+   1. Clone esse repositório nesta pasta e leia o CLAUDE.md, o AGENTS.md e o README.md dele antes de qualquer outra coisa.
+   2. Se o sistema ainda não estiver instalado, siga o INSTALAR.md do começo ao fim. Depois de instalado e com o Mercado Livre conectado, a primeira tarefa é validar os números (APURACAO.md).
+   3. Daqui em diante, este repositório é a base do meu sistema financeiro. Tudo o que eu pedir de novo (telas, relatórios, ajustes) é feito em cima dele, seguindo o AGENTS.md: o app roda na Cloudflare, o banco fica no Supabase e o código fica guardado no GitHub.
+
+   Regras que valem sempre:
+   - Senha, chave secreta e token nunca passam por este chat. Abra o arquivo para eu colar, ou me diga em que tela colar.
+   - O sistema só lê a minha conta do Mercado Livre. Nada que altere preço, estoque, anúncio ou mensagem sem eu pedir com todas as letras.
+   - Antes de apagar dado ou mexer no banco, faça uma cópia, me mostre o que muda e espere o meu "sim".
+
+   Comece conferindo se o repositório que você clonou é o meu, e não o modelo, e me diga em que ponto estamos.
+   ```
 
 3. **Responda à IA.** Daqui em diante ela conduz. Você vai:
    - clicar em **Permitir** quando o Claude pedir para rodar um comando;

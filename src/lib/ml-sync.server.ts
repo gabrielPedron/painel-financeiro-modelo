@@ -9,6 +9,11 @@
 // Uses supabaseAdmin (service role) because we write tokens / consolidated data
 // that must bypass RLS.
 import { adsDoDiaCompleto } from "@/lib/ads-do-dia";
+import {
+  SUMIDOS_POR_RODADA,
+  lerItens,
+  limiteDosSumidos,
+} from "@/lib/catalogo-itens";
 import { recebidoPelaConta } from "@/lib/mp-recebido";
 import {
   supabaseAdmin,
@@ -1123,22 +1128,39 @@ export async function getAccountToken(accountId: string): Promise<{ token: strin
 
 // ---------- Items (catálogo de anúncios) ----------
 
-type ItemDetail = {
-  id?: string;
-  title?: string;
-  seller_custom_field?: string | null;
-  status?: string | null;
-  price?: number | null;
-  thumbnail?: string | null;
-  permalink?: string | null;
-  category_id?: string | null;
-  variations?: Array<{ seller_custom_field?: string | null }> | null;
-};
+// Relê por id o anúncio que não veio na lista (encerrado ou apagado no ML): o search não traz "closed".
+// Só roda depois de uma leitura completa da lista; critério e teto em catalogo-itens.ts.
+async function releSumidos(accountId: string, token: string): Promise<number> {
+  const { data, error } = await supabaseAdmin
+    .from("ml_items")
+    .select("item_id")
+    .eq("account_id", accountId)
+    .or("status.is.null,status.neq.closed")
+    .lt("synced_at", limiteDosSumidos(Date.now()))
+    .order("synced_at", { ascending: true })
+    .limit(SUMIDOS_POR_RODADA);
+  if (error) throw new Error(`Items sumidos: ${error.message}`);
+  const ids = ((data ?? []) as Array<{ item_id: string }>).map((r) => r.item_id);
+  let relidos = 0;
+  for (let i = 0; i < ids.length; i += 20) {
+    const rows = await lerItens(accountId, ids.slice(i, i + 20), (p) => mlGet(p, token), new Date().toISOString());
+    if (rows.length > 0) {
+      const { error: upErr } = await supabaseAdmin
+        .from("ml_items")
+        .upsert(rows as never, { onConflict: "account_id,item_id" });
+      if (upErr) throw new Error(`Items sumidos upsert: ${upErr.message}`);
+      relidos += rows.length;
+    }
+    await sleep(SLEEP_MS);
+  }
+  return relidos;
+}
 
 // Sincroniza o catálogo de anúncios de uma conta. Busca todos os ids paginando
 // /users/{sellerId}/items/search (com fallback para scroll acima de 1.000) e
-// consulta detalhes em lotes de 20 via /items?ids=. Faz upsert em ml_items e
-// grava progresso a cada página em sync_jobs.progress_offset.
+// consulta detalhes em lotes de 20 (lerItens: /items?ids=, ou um por um quando o ML recusa o lote). Faz upsert em ml_items e
+// grava progresso a cada página em sync_jobs.progress_offset. No fim da lista,
+// relê por id os anúncios que não vieram nela (releSumidos).
 //
 // Respeita um limite interno de tempo (padrão 60s) para se enquadrar no
 // worker: se estourar, retorna e o job volta para a fila via retomada.
@@ -1152,7 +1174,6 @@ export async function syncItemsForAccount(
   const timeLimit = opts?.timeLimitMs ?? 60_000;
   const pageSize = 100;
   const detailBatch = 20;
-  const attrs = "id,title,seller_custom_field,status,price,thumbnail,permalink,available_quantity,variations,category_id";
 
   let offset = Math.max(0, opts?.startOffset ?? 0);
   let scrollId: string | null = opts?.startScroll ?? null;
@@ -1182,6 +1203,7 @@ export async function syncItemsForAccount(
               .update({ progress_offset: 0, progress_cursor: null })
               .eq("id", opts.jobId);
           }
+          processed += await releSumidos(accountId, token);
           return { processed, done: true, nextOffset: 0, nextScroll: null };
         }
       }
@@ -1207,6 +1229,7 @@ export async function syncItemsForAccount(
             .update({ progress_offset: 0, progress_cursor: null })
             .eq("id", opts.jobId);
         }
+        processed += await releSumidos(accountId, token);
         return { processed, done: true, nextOffset: 0, nextScroll: null };
       }
       offset += ids.length;
@@ -1220,33 +1243,7 @@ export async function syncItemsForAccount(
     // Detalhes em lotes de 20
     for (let i = 0; i < ids.length; i += detailBatch) {
       const slice = ids.slice(i, i + detailBatch);
-      const qs = new URLSearchParams({ ids: slice.join(","), attributes: attrs });
-      const { status, body } = await mlGet(`/items?${qs.toString()}`, token);
-      if (status !== 200) throw new Error(`Items multiget: HTTP ${status}`);
-      const arr = Array.isArray(body) ? (body as Array<{ code?: number; body?: ItemDetail }>) : [];
-      const rows = arr
-        .filter((e) => e.code === 200 && e.body?.id)
-        .map((e) => {
-          const it = e.body!;
-          const sku =
-            (it.seller_custom_field && String(it.seller_custom_field).trim()) ||
-            (Array.isArray(it.variations)
-              ? it.variations.find((v) => v?.seller_custom_field && String(v.seller_custom_field).trim())?.seller_custom_field ?? null
-              : null) ||
-            null;
-          return {
-            account_id: accountId,
-            item_id: it.id!,
-            title: it.title ?? it.id!,
-            seller_sku: sku,
-            status: it.status ?? null,
-            category_id: it.category_id ?? null,
-            price: it.price == null ? null : Number(it.price),
-            permalink: it.permalink ?? null,
-            thumbnail: it.thumbnail ?? null,
-            synced_at: new Date().toISOString(),
-          };
-        });
+      const rows = await lerItens(accountId, slice, (p) => mlGet(p, token), new Date().toISOString());
       if (rows.length > 0) {
         const { error } = await supabaseAdmin
           .from("ml_items")
